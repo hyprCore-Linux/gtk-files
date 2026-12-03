@@ -57,6 +57,11 @@ pub struct Sidebar {
     /// Busy/phase only — rebuild Sync row icon when this changes.
     client_busy_fingerprint: RefCell<String>,
     on_client_status: RefCell<Option<Rc<dyn Fn()>>>,
+    /// Folders this window is showing (tabs). Used to refuse an unmount
+    /// that would fail because a tab is still inside the drive.
+    on_open_locations: RefCell<Option<Rc<dyn Fn() -> Vec<gio::File>>>>,
+    /// Navigate every tab off a mount before unmounting it.
+    on_leave_mount: RefCell<Option<Rc<dyn Fn(gio::File)>>>,
     /// Debounce Connect / Setup Sync — GTK can emit activate more than once per click.
     last_action_at: Cell<Option<Instant>>,
     /// When true, `row_selected` must not navigate (rebuild / programmatic select).
@@ -113,6 +118,8 @@ impl Sidebar {
             client_status_fingerprint: RefCell::new(String::new()),
             client_busy_fingerprint: RefCell::new(String::new()),
             on_client_status: RefCell::new(None),
+            on_open_locations: RefCell::new(None),
+            on_leave_mount: RefCell::new(None),
             last_action_at: Cell::new(None),
             suppress_activate: Cell::new(false),
             highlight: RefCell::new(None),
@@ -340,6 +347,14 @@ impl Sidebar {
 
     pub fn set_on_client_status<F: Fn() + 'static>(&self, f: F) {
         *self.on_client_status.borrow_mut() = Some(Rc::new(f));
+    }
+
+    pub fn set_on_open_locations<F: Fn() -> Vec<gio::File> + 'static>(&self, f: F) {
+        *self.on_open_locations.borrow_mut() = Some(Rc::new(f));
+    }
+
+    pub fn set_on_leave_mount<F: Fn(gio::File) + 'static>(&self, f: F) {
+        *self.on_leave_mount.borrow_mut() = Some(Rc::new(f));
     }
 
     fn poll_client_status(self: &Rc<Self>) {
@@ -1357,6 +1372,7 @@ fn make_mount_row_with_icon(
         eject.set_valign(gtk::Align::Center);
         eject.set_focus_on_click(false);
         let mount = mount.clone();
+        let sidebar_eject = Rc::clone(&sidebar);
         eject.connect_clicked(move |btn| {
             // Stop the ListBox from activating the row when eject is clicked.
             if let Some(row) = btn
@@ -1369,7 +1385,8 @@ fn make_mount_row_with_icon(
                     move || row.set_activatable(true)
                 });
             }
-            eject_or_unmount(&mount);
+            let parent = btn.root().and_downcast::<gtk::Window>();
+            request_eject_or_unmount(&mount, parent.as_ref(), &sidebar_eject);
         });
         box_.append(&eject);
     }
@@ -1416,8 +1433,62 @@ fn volume_icon_name(volume: &gio::Volume) -> &'static str {
     "drive-harddisk-symbolic"
 }
 
-fn eject_or_unmount(mount: &gio::Mount) {
+/// Refuse the unmount when a tab is still inside the drive, and offer to
+/// leave that folder first. Otherwise unmount and show a dialog if it fails.
+fn request_eject_or_unmount(mount: &gio::Mount, parent: Option<&gtk::Window>, sidebar: &Sidebar) {
+    let root = mount.root();
+    let open = sidebar
+        .on_open_locations
+        .borrow()
+        .as_ref()
+        .map(|f| f())
+        .unwrap_or_default();
+    let inside: Vec<String> = open
+        .iter()
+        .filter(|file| crate::util::file_is_inside(file, &root))
+        .map(|file| {
+            file.path()
+                .map(|p| p.display().to_string())
+                .unwrap_or_else(|| file.uri().to_string())
+        })
+        .collect();
+    if inside.is_empty() {
+        eject_or_unmount(mount, parent.cloned());
+        return;
+    }
+    let name = mount_display_name(mount);
+    let listed = inside.join("\n");
+    let detail = format!(
+        "This window is showing a folder on “{name}”:\n\n{listed}\n\nUnmounting now would fail because that folder is still open."
+    );
     let mount = mount.clone();
+    let parent_win = parent.cloned();
+    let leave = sidebar.on_leave_mount.borrow().clone();
+    crate::util::confirm_dialog(
+        parent,
+        "Can't unmount",
+        &detail,
+        "Leave and Unmount",
+        move |ok| {
+            if !ok {
+                return;
+            }
+            if let Some(leave) = leave {
+                leave(root);
+            }
+            let mount = mount.clone();
+            let parent_win = parent_win.clone();
+            // Let the tab release the directory before the unmount.
+            glib::idle_add_local_once(move || {
+                eject_or_unmount(&mount, parent_win);
+            });
+        },
+    );
+}
+
+fn eject_or_unmount(mount: &gio::Mount, parent: Option<gtk::Window>) {
+    let mount = mount.clone();
+    let parent_err = parent.clone();
     if mount.can_eject() {
         mount.eject_with_operation(
             gio::MountUnmountFlags::NONE,
@@ -1425,7 +1496,11 @@ fn eject_or_unmount(mount: &gio::Mount) {
             None::<&gio::Cancellable>,
             move |res| {
                 if let Err(e) = res {
-                    eprintln!("gtk-files: eject failed: {e}");
+                    crate::util::show_error(
+                        parent_err.as_ref(),
+                        "Can't eject",
+                        &e.to_string(),
+                    );
                 }
             },
         );
@@ -1436,7 +1511,11 @@ fn eject_or_unmount(mount: &gio::Mount) {
             None::<&gio::Cancellable>,
             move |res| {
                 if let Err(e) = res {
-                    eprintln!("gtk-files: unmount failed: {e}");
+                    crate::util::show_error(
+                        parent_err.as_ref(),
+                        "Can't unmount",
+                        &e.to_string(),
+                    );
                 }
             },
         );

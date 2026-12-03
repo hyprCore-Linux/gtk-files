@@ -470,6 +470,18 @@ impl FilesWindow {
         }
         {
             let fw2 = Rc::clone(&fw);
+            sidebar.set_on_open_locations(move || {
+                fw2.all_tabs().iter().map(|tab| tab.location()).collect()
+            });
+        }
+        {
+            let fw2 = Rc::clone(&fw);
+            sidebar.set_on_leave_mount(move |root| {
+                fw2.leave_mount(&root);
+            });
+        }
+        {
+            let fw2 = Rc::clone(&fw);
             sync_setup::set_on_setup_progress(move || {
                 fw2.sidebar.rebuild();
                 fw2.sidebar.refresh_sync_if_changed();
@@ -1393,6 +1405,9 @@ impl FilesWindow {
             fw.current_tab().select_all();
         });
         bind(win, "new-folder", self, |fw, _, _| fw.action_new_folder());
+        bind(win, "add-to-folder", self, |fw, _, _| {
+            fw.action_add_to_folder()
+        });
         bind(win, "new-file", self, |fw, _, _| fw.action_new_file());
         {
             let action = gio::SimpleAction::new(
@@ -2341,6 +2356,160 @@ impl FilesWindow {
         self.prompt_new_item("New Folder", "untitled folder", true);
     }
 
+    /// Move the current folder off `root` so the drive can be unmounted.
+    fn leave_mount(&self, root: &gio::File) {
+        let home = gio::File::for_path(util::home_dir());
+        let away = if util::file_is_inside(&home, root) {
+            gio::File::for_path("/")
+        } else {
+            home
+        };
+        for tab in self.all_tabs() {
+            if util::file_is_inside(&tab.location(), root) {
+                tab.navigate(away.clone(), true);
+            }
+        }
+        self.sync_chrome();
+    }
+
+    /// Create a folder in the current directory and move the selection into it.
+    /// If that name is already a folder, warn and move only after confirmation.
+    fn action_add_to_folder(&self) {
+        let paths = self.target_paths();
+        if paths.is_empty() {
+            show_error(
+                Some(&self.window),
+                "Add to Folder",
+                "Select the files to move into the new folder.",
+            );
+            return;
+        }
+        let tab = self.current_tab();
+        let Some(dir) = tab.location_path() else {
+            show_error(
+                Some(&self.window),
+                "Add to Folder",
+                "Cannot create a folder here",
+            );
+            return;
+        };
+
+        let dialog = gtk::Window::builder()
+            .title("Add to Folder")
+            .modal(true)
+            .transient_for(&self.window)
+            .default_width(380)
+            .build();
+        gtk_theme::style_dialog(&dialog);
+        let vbox = gtk::Box::new(gtk::Orientation::Vertical, 12);
+        vbox.set_margin_start(16);
+        vbox.set_margin_end(16);
+        vbox.set_margin_top(16);
+        vbox.set_margin_bottom(16);
+        let hint = gtk::Label::new(Some("Create a folder and move the selection into it."));
+        hint.set_xalign(0.0);
+        hint.set_wrap(true);
+        vbox.append(&hint);
+        let entry = gtk::Entry::builder()
+            .text("New Folder")
+            .hexpand(true)
+            .build();
+        entry.select_region(0, -1);
+        vbox.append(&entry);
+        let buttons = gtk::Box::new(gtk::Orientation::Horizontal, 8);
+        buttons.set_halign(gtk::Align::End);
+        let cancel = gtk_theme::labeled_button(gtk_theme::icon_for_label("Cancel"), "Cancel");
+        let ok = gtk_theme::labeled_button(gtk_theme::icon_for_label("Create"), "Create");
+        ok.add_css_class("suggested-action");
+        buttons.append(&cancel);
+        buttons.append(&ok);
+        vbox.append(&buttons);
+        dialog.set_child(Some(&vbox));
+
+        {
+            let d = dialog.clone();
+            cancel.connect_clicked(move |_| d.close());
+        }
+
+        let window = self.window.clone();
+        let tab = Rc::clone(&tab);
+        let entry_run = entry.clone();
+        let dialog_run = dialog.clone();
+        let run = Rc::new(RefCell::new(None::<Box<dyn Fn()>>));
+        let run_slot = Rc::clone(&run);
+        *run.borrow_mut() = Some(Box::new(move || {
+            let name = entry_run.text().trim().to_string();
+            if name.is_empty()
+                || name == "."
+                || name == ".."
+                || name.contains('/')
+                || name.contains('\0')
+            {
+                show_error(Some(&window), "Add to Folder", "Invalid folder name");
+                return;
+            }
+            let dest = dir.join(&name);
+            let paths = paths.clone();
+            let window = window.clone();
+            let tab = Rc::clone(&tab);
+            let dialog = dialog_run.clone();
+            if dest.symlink_metadata().is_ok() {
+                if !dest.is_dir() {
+                    show_error(
+                        Some(&window),
+                        "Add to Folder",
+                        &format!("“{name}” already exists and is not a folder."),
+                    );
+                    return;
+                }
+                let window_move = window.clone();
+                let tab_move = Rc::clone(&tab);
+                let dest_move = dest.clone();
+                let paths_move = paths.clone();
+                let dialog_move = dialog.clone();
+                util::confirm_dialog(
+                    Some(&window),
+                    "Folder already exists",
+                    &format!("“{name}” already exists. Move the selected items into it?"),
+                    "Move",
+                    move |ok| {
+                        if !ok {
+                            return;
+                        }
+                        dialog_move.close();
+                        move_selection_into(&window_move, &tab_move, &dest_move, &paths_move);
+                    },
+                );
+                return;
+            }
+            match file_ops::create_folder(&dir, &name) {
+                Ok(created) => {
+                    dialog.close();
+                    move_selection_into(&window, &tab, &created, &paths);
+                }
+                Err(e) => show_error(Some(&window), "Add to Folder", &e),
+            }
+        }));
+        {
+            let run_slot = Rc::clone(&run_slot);
+            ok.connect_clicked(move |_| {
+                if let Some(run) = run_slot.borrow().as_ref() {
+                    run();
+                }
+            });
+        }
+        {
+            let run_slot = Rc::clone(&run);
+            entry.connect_activate(move |_| {
+                if let Some(run) = run_slot.borrow().as_ref() {
+                    run();
+                }
+            });
+        }
+        dialog.present();
+        entry.grab_focus();
+    }
+
     fn action_new_file(&self) {
         self.prompt_new_item("New Document", "Untitled Document", false);
     }
@@ -2456,6 +2625,31 @@ impl FilesWindow {
         dialog.present();
         entry.grab_focus();
     }
+}
+
+fn move_selection_into(
+    window: &gtk::ApplicationWindow,
+    tab: &Rc<FolderTab>,
+    dest: &Path,
+    paths: &[PathBuf],
+) {
+    let moving: Vec<PathBuf> = paths
+        .iter()
+        .filter(|path| *path != dest && !dest.starts_with(path))
+        .cloned()
+        .collect();
+    if moving.is_empty() {
+        show_error(
+            Some(window),
+            "Add to Folder",
+            "None of the selected items can be moved into that folder.",
+        );
+        return;
+    }
+    let tab = Rc::clone(tab);
+    file_ops::drop_into(Some(window), dest, &moving, true, false, move || {
+        tab.refresh();
+    });
 }
 
 fn bind<F>(win: &gtk::ApplicationWindow, name: &str, fw: &Rc<FilesWindow>, f: F)
@@ -2781,6 +2975,7 @@ fn build_app_menu() -> (gio::Menu, gtk_theme::IconMenu) {
     icons.append_action(&edit, "Add to Favorites", "win.add-favorite");
     icons.append_action(&edit, "Add Bookmark", "win.add-bookmark");
     icons.append_action(&edit, "Select All", "win.select-all");
+    icons.append_action(&edit, "Add to Folder…", "win.add-to-folder");
     icons.append_action(&edit, "Rename…", "win.rename");
     icons.append_action(&edit, "Move to Trash", "win.trash");
     icons.append_action(&edit, "Delete Permanently…", "win.delete");
@@ -2882,6 +3077,7 @@ fn show_context_menu(
         if paths.iter().any(|p| places::is_bookmark(p)) {
             icons.append_action(&edit, "Remove Bookmark", "win.remove-bookmark");
         }
+        icons.append_action(&edit, "Add to Folder…", "win.add-to-folder");
         icons.append_action(&edit, "Rename...", "win.rename");
         menu.append_section(None, &edit);
 

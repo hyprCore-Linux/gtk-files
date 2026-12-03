@@ -582,18 +582,18 @@ fn resolve_overwrite_jobs(
                 .map(|n| n.to_string_lossy().to_string())
                 .unwrap_or_else(|| dest.display().to_string());
             let kind = if dest.is_dir() { "folder" } else { "file" };
-            let verb = if move_files { "move" } else { "copy" };
+            let verbing = if move_files { "moving" } else { "copying" };
             let can_merge = src.is_dir() && dest.is_dir();
             let detail = if can_merge {
                 format!(
                     "A folder named “{name}” already exists in the destination.\n\n\
                      Merge — combine the contents of both folders\n\
-                     Replace — replace the existing folder with the one you are {verb}ing"
+                     Replace — replace the existing folder with the one you are {verbing}"
                 )
             } else {
                 format!(
                     "A {kind} named “{name}” already exists in the destination.\n\n\
-                     Replace it with the one you are {verb}ing?"
+                     Replace it with the one you are {verbing}?"
                 )
             };
             let message = if can_merge {

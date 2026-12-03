@@ -248,6 +248,19 @@ pub fn file_from_dir_and_info(dir: &gio::File, info: &gio::FileInfo) -> gio::Fil
     dir.child(info.name())
 }
 
+/// True when `child` is `root` or a path inside it.
+///
+/// Local paths compare by component so `/media/disk` does not match
+/// `/media/disk2`. Remote URIs use the same boundary on the URI string.
+pub fn file_is_inside(child: &gio::File, root: &gio::File) -> bool {
+    if let (Some(root_path), Some(child_path)) = (root.path(), child.path()) {
+        return child_path == root_path || child_path.starts_with(root_path);
+    }
+    let root_uri = root.uri().trim_end_matches('/').to_string();
+    let child_uri = child.uri().to_string();
+    child_uri == root_uri || child_uri.starts_with(&format!("{root_uri}/"))
+}
+
 #[allow(dead_code)]
 pub fn path_display(path: &Path) -> String {
     let home = home_dir();

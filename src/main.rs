@@ -436,6 +436,10 @@ fn load_css() {
             padding: 1px;
             box-shadow: 0 0 1px alpha(@theme_fg_color, 0.6);
         }
+        /* Empty directory: same icon, slightly dimmed. */
+        .file-row-content.empty-folder {
+            opacity: 0.62;
+        }
         .file-row-content.sync-deleted {
             opacity: 0.55;
         }

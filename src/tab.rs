@@ -1390,6 +1390,49 @@ fn make_sync_emblem(pixel_size: i32) -> gtk::Image {
     )
 }
 
+/// Local directories only. A network listing must not open each child.
+fn local_dir_is_empty(info: &gio::FileInfo, file: &gio::File) -> bool {
+    if !is_directory(info) || sync_status::is_deleted_file_info(info) {
+        return false;
+    }
+    let uri = file.uri().to_string();
+    if crate::network::uri_is_network_scheme(&uri) {
+        return false;
+    }
+    let Some(path) = file.path() else {
+        return false;
+    };
+    if crate::network::uri_is_network_scheme(&path.display().to_string()) {
+        return false;
+    }
+    let Ok(mut entries) = std::fs::read_dir(&path) else {
+        return false;
+    };
+    entries.next().is_none()
+}
+
+fn apply_empty_folder(row: &impl IsA<gtk::Widget>, info: &gio::FileInfo, file: &gio::File) -> bool {
+    let empty = local_dir_is_empty(info, file);
+    if empty {
+        row.add_css_class("empty-folder");
+    } else {
+        row.remove_css_class("empty-folder");
+    }
+    empty
+}
+
+fn note_empty_folder(widget: &impl IsA<gtk::Widget>, empty: bool) {
+    if !empty {
+        return;
+    }
+    let extra = "Empty folder";
+    match widget.tooltip_text() {
+        Some(text) if text.contains(extra) => {}
+        Some(text) => widget.set_tooltip_text(Some(&format!("{text}\n{extra}"))),
+        None => widget.set_tooltip_text(Some(extra)),
+    }
+}
+
 fn sync_state_for_info(info: &gio::FileInfo) -> Option<SyncFileState> {
     if sync_status::is_deleted_file_info(info) {
         return Some(SyncFileState::Deleted);
@@ -2140,8 +2183,11 @@ fn build_tree_column_view(
                 if sync_status::is_deleted_file_info(&info) {
                     icon.set_from_gicon(&icon_for_info(&info, false));
                     icon.set_pixel_size(32);
+                    row.remove_css_class("empty-folder");
                 } else {
                     thumbnails::apply_thumbnail(&icon, &file, &info, 32, false);
+                    let empty = apply_empty_folder(&row, &info, &file);
+                    note_empty_folder(&row, empty);
                 }
                 unsafe {
                     if let Some(ptr) =
@@ -2153,6 +2199,7 @@ fn build_tree_column_view(
             } else {
                 icon.set_from_gicon(&icon_for_info(&info, false));
                 icon.set_pixel_size(32);
+                row.remove_css_class("empty-folder");
             }
         });
         factory.connect_unbind(|_, item| {
@@ -2531,8 +2578,11 @@ fn build_grid_view(
             if sync_status::is_deleted_file_info(&info) {
                 icon.set_from_gicon(&icon_for_info(&info, false));
                 icon.set_pixel_size(size);
+                box_.remove_css_class("empty-folder");
             } else {
                 thumbnails::apply_thumbnail(&icon, &file, &info, size, true);
+                let empty = apply_empty_folder(&box_, &info, &file);
+                note_empty_folder(&box_, empty);
             }
             unsafe {
                 if let Some(ptr) =
@@ -2544,6 +2594,7 @@ fn build_grid_view(
         } else {
             icon.set_from_gicon(&icon_for_info(&info, false));
             icon.set_pixel_size(size);
+            box_.remove_css_class("empty-folder");
         }
     });
     factory.connect_unbind(|_, item| {
